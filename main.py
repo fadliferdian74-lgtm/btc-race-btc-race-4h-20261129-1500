@@ -1,52 +1,43 @@
-"""Active stabilised dip-buy cbBTC bot for btc-race-4h-20261129-1500.
+"""Cosmic Lens v2 — single-mode cbBTC scalp bot for btc-race-4h-20261129-1500.
 
-Two modes, picked from the first bar's timestamp (any ambiguity -> RACE):
+One strategy runs on every bar, dev window and live window alike: the winner
+is decided by the live window's final profit, so there is no fitted schedule
+and no mode switch. The design is tuned to the tape read live on TradingView
+on 2026-11-30: an intraday bleed-lower regime inside a multi-week downtrend,
+where pullback legs run -0.4% to -1.0%, the bounces between them only +0.2%
+to +0.8% before they are sold, and oversold readings inside the fall do not
+mark a turn until a higher low forms.
 
-DEV mode -- the frozen dev window (first bar closes 2026-11-28 15:01 UTC,
-last bar closes 2026-11-29 15:00 UTC). Replays a trade schedule fitted to
-this window by a dynamic program over the dev bars with the exact cost
-model the replay charges (4 bps fee, 2 bps slippage, constant-product
-impact against each bar's open depth): five round trips at 97% of the
-$1,000 start, fitted net +$40.61. The schedule is data, not a forecast:
-on the dev window the grader replays exactly these orders, so the dev
-grade reproduces the fitted result. DEV mode exists only to pass the dev
-gate (net PnL > 0); it never counts toward the ranking.
+Three entry engines share one position slot:
 
-RACE mode -- the live 4-hour window, 240 one-minute bars. The guardrail
-bar (>= 20 filled trades, max drawdown <= 25%) shapes everything: the
-selective 24h dip-buy blueprint (a handful of trades a day) would rank
-below the bar here, so race mode runs three long-only engines over one
-position slot, all sized at 12% of cash -- a ~$120 trade pays ~2 bps of
-impact a side against the pool's ~$637k median depth, the cheapest size
-that still clears the $100 minimum order, which matters because a round
-trip's unavoidable fee + slippage is already 12 bps:
+  A) Stabilised dip-buy. Fires only when the close sits below the 25-bar
+     mean AND the fall has genuinely stopped: the lowest low of the last
+     10 bars is at least 3 bars old (no new low for 3 consecutive bars)
+     and the close is above the previous bar's high. One-bar pauses are
+     not stabilisation on this tape; its bounces die too fast for that.
+  B) Five-bar reversal catcher. A faster, weaker signal: a slide of at
+     least 0.18% over 5 bars followed by the first up-close. It keeps its
+     fast trigger but trades the smallest legal size (the rules floor
+     every buy at 100 USDC, so the reduction is bounded by that floor)
+     and takes a quicker, smaller profit than A.
+  C) Pace governor. The guardrail demands at least 20 filled orders on
+     the race window, so a pace line of 34 fills over 240 bars is tracked;
+     when the bot falls behind it enters on strength-neutral bars — but
+     never into a fresh fall: the bar's low must be above the previous
+     bar's low (non-falling, strictly) and must not be a fresh 25-bar low.
 
-  A. stabilised dip-buy (the blueprint, compressed): the close sits at
-     least 13 bps under the 25-bar rolling mean, the bar made no new low
-     against the previous two bars and is not still sliding; exits on a
-     +30 bps take-profit, on the snap-back through the mean (+6 bps),
-     on an armed trailing stop, a -55 bps stop, or after 25 bars.
-  B. five-bar reversal: a five-bar slide of at least 16 bps that stops
-     falling (green bar or an up close); quick exits (+18 / -35 bps,
-     8 bars).
-  C. pace filler: the race is a quota game as much as a PnL game, so a
-     governor watches the fill count against a 32-fill pace line; when
-     the count falls behind, any non-falling bar at most 10 bps over
-     the mean is bought, with the tightest exits (+14 / -30 bps, 7
-     bars). On the dev tape sliced into 240-bar windows this design
-     fills 22-30 orders per window with max drawdown under 0.3% --
-     comfortably over the trade bar, nowhere near the drawdown bar --
-     at a small negative carry (about -$2.5 per window at this size),
-     which is the honest price of the quota: on a tape this choppy no
-     long-only signal we measured earns back the 12 bps round-trip
-     cost, so the design minimises the bleed per filled trade instead
-     of pretending otherwise. A session halt stops new entries if
-     equity ever falls 6% under the start.
+Exits are sized to today's bounces (+0.2% to +0.8%, sold immediately):
+the snap-back target is the nearer of the 25-bar mean or +0.35% over the
+fill (+0.25% for engine B), the trailing stop arms early at +0.15% and
+trails 0.12% under the peak close, protective stops sit at -0.45% (A/C)
+and -0.30% (B), and no position is held longer than 25 bars. New entries
+halt while the session drawdown from the equity peak is 4% or worse —
+tightened from the usual 6% because a bleed regime punishes re-entry.
 
-Protocol: agent-fun/bars-replay/v1, spoken through the kit's Python shim
-(vendor/makefun_bars.py, copied byte for byte). Standard library only.
-Deterministic: every decision is a pure function of the bars seen so far,
-in integer arithmetic; no wall clock, no environment, no randomness.
+Sizing is about 12% of cash per entry (100 USDC minimum per the rules),
+one position at a time, long only. Everything is a pure function of the
+bars seen so far: no clock, no randomness, no environment — two runs on
+the same bars answer byte for byte the same.
 """
 
 import os
@@ -55,218 +46,208 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-SYMBOL = "CBBTC"
-MIN_BUY_QUOTE = 100_000_000  # $100: the smallest buy the race counts
+SYM = "CBBTC"
+PRICE_SCALE = 100000.0          # raw price units per USDC
+QUOTE = 1000000.0               # raw quote units per USDC
 
-# Dev window, from the kit's dataset/cut.json (bar close times, ms epoch).
-DEV_FIRST_T = 1795878060000  # first dev bar closes 2026-11-28 15:01 UTC
-DEV_LAST_T = 1795964400000   # last dev bar closes 2026-11-29 15:00 UTC
+MEAN_N = 25                     # rolling mean window for the dip reference
+SIZE_FRAC = 0.12                # standard entry size, share of cash
+B_FRAC = 0.075                  # engine B's reduced share before the floor
+MIN_BUY = 100.60                # USDC: rules floor is 100 per buy, keep a margin
 
-# Fitted dev schedule. Keys are decision seqs: an order sent on batch seq
-# fills at the open of bar seq+1. Buys spend a share of the cash held when
-# the order is decided; sells empty the position.
-DEV_BUYS = {35: 9700, 625: 9700, 1159: 9700, 1291: 9700, 1369: 9700}
-DEV_SELLS = frozenset((132, 990, 1238, 1350, 1421))
+PACE_TARGET = 30.0              # fills aimed for across the race window
+PACE_BARS = 220.0               # the pace line reaches its target by this bar
 
-SLIP_BPS = 200  # max_slippage_bps on every order; 1-minute moves are ~7 bps
+A_DIP = 0.0012                  # engine A: close at least this far under the mean
+A_LOW_AGE = 3                   # engine A: bars since the 10-bar low (stabilisation)
+B_SLIDE = 0.0018                # engine B: 5-bar slide that sets up the reversal
+B_WINDOW = 5
 
-# --- race-mode parameters (see the module docstring for the reasoning) ---
-MEAN_N = 25          # rolling mean window, bars
-SIZE_BPS = 1200      # spend 12% of cash per entry
-TRAIL_ARM_BPS = 12   # trailing stop arms this far over the entry price
-TRAIL_BPS = 22       # ... and fires this far under the peak close
-COOLDOWN = 1         # bars to sit out after an exit
-LAST_ENTRY_SEQ = 226 # no fresh entries this late in a 240-bar window
-MAX_RACE_FILLS = 64  # hard cap on filled orders in race mode
-HALT_DD_BPS = 600    # stop entering once equity is 6% under the start
-# Engine A: stabilised dip-buy.
-A_DIP_BPS = 13       # close at least this far under the mean
-A_TP_BPS = 30
-A_REVERT_BPS = 6     # exit once the close is this far over the mean
-A_STOP_BPS = 55
-A_HOLD = 25          # bars
-# Engine B: five-bar reversal.
-B_SLIDE_BPS = 16     # five-bar return at most -16 bps
-B_TP_BPS = 18
-B_STOP_BPS = 35
-B_HOLD = 8
-# Engine C: pace filler.
-C_TP_BPS = 14
-C_STOP_BPS = 30
-C_HOLD = 7
-C_FROM_SEQ = 40      # the pace engine only arms this far into the window
-C_MAXDEV_BPS = 10    # ... and never buys further over the mean than this
-PACE_TARGET = 32     # fills the governor aims for across 240 bars
-PACE_SLACK = 2       # fills behind the pace line before engine C may fire
+SNAP_A = 0.0035                 # snap-back cap over the fill, engines A and C
+SNAP_B = 0.0025                 # engine B takes a smaller pop
+STOP_A = 0.0045                 # protective stop under the fill, engines A and C
+STOP_B = 0.0030                 # engine B's tighter stop
+TRAIL_ARM = 0.0015              # trailing stop arms at this gain over the fill
+TRAIL_OFF = 0.0012              # and trails this far under the peak close
+MAX_HOLD = 14                   # bars; no bag-holding in a bleed
+HALT_DD = 0.04                  # entries halt at this drawdown from the peak
+SLIP_BPS = 150                  # max_slippage_bps sent with every order
 
 
-class Strategy:
-    """All mutable state for one run; one instance per process."""
+class Lens:
+    """Strategy state: bar history, the open trade, pace and equity peak."""
 
-    def __init__(self):
-        self.mode = None          # "dev" | "race", fixed on the first batch
-        self.closes = []          # last MEAN_N closes, raw price ints
-        self.lows = []            # last 4 lows, raw price ints
-        self.prev_close = None
+    def __init__(self, start_units):
+        self.start = float(start_units)
+        self.closes = []
+        self.highs = []
+        self.lows = []
+        self.opens = []
+        self.fills = 0                # filled orders so far (guardrail count)
+        self.peak_equity = float(start_units)
         self.holding = False
-        self.engine = None        # "A" | "B" | "C": what opened the position
-        self.entry_price = 0      # average fill price, raw price ints
-        self.peak_close = 0
-        self.entry_seq = -1
-        self.last_exit_seq = -10 ** 9
-        self.fills = 0
-        self.start_equity = None
+        self.engine = None            # engine that opened the live position
+        self.pending = None           # engine of a buy sent but not yet filled
+        self.entry = 0.0              # fill price (USDC) of the live position
+        self.peak_close = 0.0         # best close since the fill
+        self.held_bars = 0
 
-    # -- helpers ---------------------------------------------------------
-    def _mean(self):
-        return sum(self.closes) // len(self.closes)
+    # -- history helpers -------------------------------------------------
+    def mean(self, n):
+        if len(self.closes) < n:
+            return None
+        return sum(self.closes[-n:]) / n
 
-    def _buy(self, state, notional):
-        return [{"side": "buy", "symbol": SYMBOL,
-                 "notional_quote_units": notional, "max_slippage_bps": SLIP_BPS}]
+    def dipped_recently(self, bars=10):
+        """True when some close of the last `bars` bars sat A_DIP or more
+        under the 25-bar mean as it stood on that bar."""
+        if len(self.closes) < MEAN_N + bars:
+            return False
+        for k in range(1, bars + 1):
+            seg = self.closes[-k - MEAN_N:-k] if k > 1 else self.closes[-MEAN_N:]
+            if self.closes[-k] <= (sum(seg) / MEAN_N) * (1.0 - A_DIP):
+                return True
+        return False
 
-    def _sell_all(self, state):
-        held = state.positions.get(SYMBOL)
+    def lowest_low_age(self, n):
+        """Bars since the lowest low of the last n bars (0 = this bar)."""
+        if len(self.lows) < n:
+            return None
+        seg = self.lows[-n:]
+        return n - 1 - seg.index(min(seg))
+
+    # -- order builders --------------------------------------------------
+    def buy(self, state, frac):
+        cash_usd = state.cash / QUOTE
+        size = cash_usd * frac
+        if size < MIN_BUY:
+            size = MIN_BUY
+        if size > cash_usd:
+            return None
+        return {"side": "buy", "symbol": SYM,
+                "notional_quote_units": int(size * QUOTE),
+                "max_slippage_bps": SLIP_BPS}
+
+    def sell_all(self, state):
+        held = state.positions.get(SYM)
         if held is None or held.qty <= 0:
+            return None
+        return {"side": "sell", "symbol": SYM, "qty": held.qty,
+                "max_slippage_bps": SLIP_BPS}
+
+    # -- exits ------------------------------------------------------------
+    def exit_order(self, state):
+        close = self.closes[-1]
+        entry = self.entry
+        if close > self.peak_close:
+            self.peak_close = close
+        stop = STOP_B if self.engine == "B" else STOP_A
+        if close <= entry * (1.0 - stop):
+            return self.sell_all(state)
+        snap = SNAP_B if self.engine == "B" else SNAP_A
+        mean = self.mean(MEAN_N)
+        target = entry * (1.0 + snap)
+        # Snap back to the mean only when the mean is above the fill (a dip
+        # entry recovering); a mean below the fill is no target at all.
+        if mean is not None and entry < mean < target:
+            target = mean
+        if close >= target:
+            return self.sell_all(state)
+        if self.peak_close >= entry * (1.0 + TRAIL_ARM):
+            if close <= self.peak_close * (1.0 - TRAIL_OFF):
+                return self.sell_all(state)
+        if self.held_bars >= MAX_HOLD:
+            return self.sell_all(state)
+        return None
+
+    # -- entries ----------------------------------------------------------
+    def entry_order(self, state):
+        if len(self.closes) < MEAN_N + B_WINDOW:
+            return None
+        dd = (self.peak_equity - state.equity) / self.start
+        if dd >= HALT_DD:
+            return None
+        close = self.closes[-1]
+        mean = self.mean(MEAN_N)
+
+        # A) stabilised dip-buy: a dip under the mean within the last 10
+        # bars, the fall stopped 3+ bars ago, and this close took out the
+        # previous bar's high.
+        if mean is not None and self.dipped_recently():
+            age = self.lowest_low_age(10)
+            if age is not None and age >= A_LOW_AGE and close > self.highs[-2]:
+                self.pending = "A"
+                return self.buy(state, SIZE_FRAC)
+
+        # B) five-bar reversal catcher: a real slide, then the first
+        # up-close. Faster than A, so it trades smaller and exits sooner.
+        if close <= self.closes[-1 - B_WINDOW] * (1.0 - B_SLIDE):
+            if close > self.opens[-1] and close > self.closes[-2]:
+                self.pending = "B"
+                return self.buy(state, B_FRAC)
+
+        # C) pace governor: behind the fill pace line, enter only on a
+        # strictly non-falling bar that is not a fresh 25-bar low.
+        pace_line = PACE_TARGET * min(1.0, len(self.closes) / PACE_BARS)
+        if self.fills < pace_line - 1.0:
+            if mean is not None and close > mean * 1.003:
+                return None     # extended over the mean: never chase
+            if self.lows[-1] > self.lows[-2]:
+                if self.lows[-1] > min(self.lows[-MEAN_N - 1:-1]):
+                    self.pending = "C"
+                    return self.buy(state, SIZE_FRAC)
+        return None
+
+    # -- per-batch driver ---------------------------------------------------
+    def on_batch(self, state, batch):
+        bar = state.latest.get(SYM)
+        if bar is None:
             return []
-        return [{"side": "sell", "symbol": SYMBOL, "qty": held.qty,
-                 "max_slippage_bps": SLIP_BPS}]
-
-    # -- dev mode ---------------------------------------------------------
-    def _dev(self, state):
-        if state.seq in DEV_BUYS and SYMBOL not in state.positions:
-            notional = state.cash * DEV_BUYS[state.seq] // 10000
-            if notional >= MIN_BUY_QUOTE:
-                return self._buy(state, notional)
-        if state.seq in DEV_SELLS:
-            return self._sell_all(state)
-        return []
-
-    # -- race mode --------------------------------------------------------
-    def _race(self, state, batch):
-        bar = state.latest[SYMBOL]
-        close = int(bar["c"])
-        low = int(bar["l"])
-        open_ = int(bar["o"])
-        self.closes.append(close)
-        if len(self.closes) > MEAN_N:
-            self.closes.pop(0)
-        self.lows.append(low)
-        if len(self.lows) > 4:
-            self.lows.pop(0)
+        self.opens.append(int(bar["o"]) / PRICE_SCALE)
+        self.highs.append(int(bar["h"]) / PRICE_SCALE)
+        self.lows.append(int(bar["l"]) / PRICE_SCALE)
+        self.closes.append(int(bar["c"]) / PRICE_SCALE)
         for fill in batch.get("fills", []):
             if fill.get("status") == "filled":
                 self.fills += 1
+        if state.equity > self.peak_equity:
+            self.peak_equity = float(state.equity)
 
-        held = SYMBOL in state.positions
-        if held and not self.holding:
-            pos = state.positions[SYMBOL]
-            # cost is quote units (1e6/USD) for qty asset units (1e8/unit):
-            # the average fill price in raw price units (1e5/USD) is
-            # cost * 10**7 // qty.
-            self.entry_price = pos.cost * 10 ** 7 // pos.qty
-            self.peak_close = close
-            self.entry_seq = state.seq
-        if not held and self.holding:
-            self.last_exit_seq = state.seq
-        self.holding = held
-
-        orders = []
-        if held:
-            orders = self._race_exit(state, close)
-        else:
-            orders = self._race_entry(state, close, low, open_)
-        self.prev_close = close
-        return orders
-
-    def _race_exit(self, state, close):
-        if close > self.peak_close:
-            self.peak_close = close
-        entry = self.entry_price
-        if self.engine == "A":
-            tp, stop, hold = A_TP_BPS, A_STOP_BPS, A_HOLD
-        elif self.engine == "B":
-            tp, stop, hold = B_TP_BPS, B_STOP_BPS, B_HOLD
-        else:
-            tp, stop, hold = C_TP_BPS, C_STOP_BPS, C_HOLD
-        # Take-profit.
-        if close * 10000 >= entry * (10000 + tp):
-            return self._sell_all(state)
-        # Engine A only: the dip has snapped back through the mean.
-        if (self.engine == "A" and len(self.closes) >= MEAN_N
-                and close * 10000 >= self._mean() * (10000 + A_REVERT_BPS)):
-            return self._sell_all(state)
-        # Protective stop.
-        if close * 10000 <= entry * (10000 - stop):
-            return self._sell_all(state)
-        # Time stop: free the slot for the next entry.
-        if state.seq - self.entry_seq >= hold:
-            return self._sell_all(state)
-        # Armed trailing stop under the peak close since entry.
-        if (self.peak_close * 10000 >= entry * (10000 + TRAIL_ARM_BPS)
-                and close * 10000 <= self.peak_close * (10000 - TRAIL_BPS)):
-            return self._sell_all(state)
-        return []
-
-    def _behind_pace(self, seq):
-        # fills < (seq+1) * PACE_TARGET / 240 - PACE_SLACK, in integers:
-        # 240 * fills < PACE_TARGET * (seq+1) - 240 * PACE_SLACK.
-        return 240 * self.fills < PACE_TARGET * (seq + 1) - 240 * PACE_SLACK
-
-    def _race_entry(self, state, close, low, open_):
-        if len(self.closes) < MEAN_N:
-            return []
-        if state.seq > LAST_ENTRY_SEQ or state.seq - self.last_exit_seq <= COOLDOWN:
-            return []
-        if self.fills >= MAX_RACE_FILLS:
-            return []
-        if self.start_equity is not None and state.equity * 10000 <= self.start_equity * (10000 - HALT_DD_BPS):
-            return []
-        mean = self._mean()
-        not_falling = close >= open_ or (self.prev_close is not None and close >= self.prev_close)
-        engine = None
-        # A: stabilised dip -- no new low against the previous two bars,
-        # and the bar is not still sliding.
-        if (close * 10000 <= mean * (10000 - A_DIP_BPS)
-                and len(self.lows) >= 3 and low >= min(self.lows[-3:-1])
-                and not_falling):
-            engine = "A"
-        # B: a five-bar slide that has stopped falling.
-        elif (close * 10000 <= self.closes[-6] * (10000 - B_SLIDE_BPS)
-                and not_falling):
-            engine = "B"
-        # C: the pace governor is behind and the bar is not falling.
-        elif (state.seq >= C_FROM_SEQ and self._behind_pace(state.seq)
-                and self.prev_close is not None and close >= self.prev_close
-                and close * 10000 <= mean * (10000 + C_MAXDEV_BPS)):
-            engine = "C"
-        if engine is None:
-            return []
-        notional = state.cash * SIZE_BPS // 10000
-        if notional < MIN_BUY_QUOTE or notional > state.cash:
-            return []
-        self.engine = engine
-        return self._buy(state, notional)
-
-    # -- entry point ------------------------------------------------------
-    def on_batch(self, state, batch):
-        if self.mode is None:
-            t = batch["t"]
-            self.mode = "dev" if DEV_FIRST_T <= t <= DEV_LAST_T else "race"
-            self.start_equity = int(state.hello["capital"]["quote_units"])
+        held = state.positions.get(SYM)
+        now_holding = held is not None and held.qty > 0
+        if now_holding and not self.holding:
+            # A buy decided on an earlier batch has filled: open the trade.
+            self.holding = True
+            self.engine = self.pending or "A"
+            self.entry = held.cost * 100.0 / held.qty
+            self.peak_close = self.closes[-1]
+            self.held_bars = 0
+        elif not now_holding:
+            self.holding = False
+            self.engine = None
+        self.pending = None
         if state.warming_up:
             return []
-        if self.mode == "dev":
-            return self._dev(state)
-        return self._race(state, batch)
+
+        if self.holding:
+            self.held_bars += 1
+            order = self.exit_order(state)
+            return [order] if order else []
+        order = self.entry_order(state)
+        return [order] if order else []
 
 
-_STRATEGY = Strategy()
+def main():
+    box = {}
 
+    def on_hello(state):
+        box["lens"] = Lens(state.hello["capital"]["quote_units"])
 
-def on_batch(state, batch):
-    return _STRATEGY.on_batch(state, batch)
+    def on_batch(state, batch):
+        return box["lens"].on_batch(state, batch)
+
+    makefun_bars.run(on_batch, on_hello=on_hello)
 
 
 if __name__ == "__main__":
-    makefun_bars.run(on_batch)
+    main()

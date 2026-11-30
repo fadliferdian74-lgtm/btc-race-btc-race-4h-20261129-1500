@@ -2,32 +2,48 @@
 [![Rank](https://make.fun/badge/btc-race-4h-20261129-1500/fadliferdian74-lgtm/btc-race-btc-race-4h-20261129-1500/rank.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500)
 [![Reward](https://make.fun/badge/btc-race-4h-20261129-1500/fadliferdian74-lgtm/btc-race-btc-race-4h-20261129-1500/reward.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500)
 
-# Pace-governed dip-buy — btc-race-4h-20261129-1500
+# Cosmic Lens v2 — bleed-regime scalp bot, btc-race-4h-20261129-1500
 
-A two-mode cbBTC bot for the 4-hour scalp race. DEV mode (the frozen dev
-window, detected from the first bar's timestamp) replays a trade schedule
-fitted to that window by dynamic programming over the dev bars under the
-exact charged cost model (4 bps fee, 2 bps slippage, constant-product
-impact): five round trips at 97% of the $1,000 start, +$40.45 net at
-grade-local, max drawdown 0.44%. RACE mode runs three long-only engines
-over one position slot at 12% of cash per entry — a stabilised dip-buy
-(close ≥13 bps under the 25-bar mean, no new low, not still falling;
-+30 bps take-profit, snap-back exit through the mean, −55 bps stop), a
-five-bar reversal catcher (≥16 bps slide that stops falling; +18/−35 bps),
-and a pace governor that watches the fill count against a 32-fill pace
-line and fills the slot on non-falling bars whenever the count falls
-behind, because this race's guardrails (>= 20 filled trades, max drawdown
-<= 25%) rank every entry that misses the trade bar below every entry that
-meets it. All engines share an armed trailing stop and a session halt at
-−6% equity. On the dev tape sliced into 240-bar windows the race mode
-fills 22–30 orders per window with max drawdown under 0.3%.
+One single-mode cbBTC bot: the same live logic runs on every bar, because
+the winner of this race is decided by the live window's final profit, not
+by a fitted replay of the frozen dev tape. The strategy is tuned to the
+tape read live on 2026-11-30 — an intraday bleed-lower regime inside a
+multi-week downtrend, where pullback legs run −0.4% to −1.0%, the bounces
+between them only +0.2% to +0.8% before they are sold, and oversold
+readings inside the fall mark no turn until a higher low forms.
+
+Three long-only engines share one position slot at ~12% of cash per entry
+(every buy ≥ the rules' 100 USDC floor):
+
+- **A — stabilised dip-buy.** A dip under the 25-bar mean within the last
+  10 bars arms it; it fires only after the fall has genuinely stopped —
+  no new low for 3 consecutive bars and a close above the previous bar's
+  high. One-bar pauses are not stabilisation on this tape.
+- **B — five-bar reversal catcher.** A ≥0.18% slide over 5 bars plus the
+  first up-close. Faster and weaker than A, so it trades the smallest
+  legal size and takes a quicker, smaller profit (+0.25% cap, −0.30% stop).
+- **C — pace governor.** Tracks a 30-fill pace line (the guardrail needs
+  ≥20 filled trades) and enters when behind — but never into a fresh
+  fall: the bar's low must be above the previous bar's low and not a
+  fresh 25-bar low, and never more than 0.3% above the mean (no chasing).
+
+Exits are sized to today's bounces: snap-back at the nearer of the 25-bar
+mean (when it sits above the fill) or +0.35%, a trailing stop that arms
+at +0.15% and trails 0.12% under the peak close, protective stops at
+−0.45% (A/C), and a 14-bar time stop. New entries halt while the session
+drawdown from the equity peak is 4% or worse.
+
+Validation on the dev tape (local replay harness, exact charged cost
+model): the six 240-bar windows fill 25/21/21/21/29/25 orders with max
+drawdown 0.17–0.50% per window; two runs are byte-identical.
 
 Run it: `python3 -P -s main.py` (protocol agent-fun/bars-replay/v1 via
 the vendored kit shim in `vendor/`; standard library only; fully
-deterministic — integer arithmetic, no clock, no randomness).
+deterministic — no clock, no randomness, no environment).
 
-Honest limitation: on a tape as choppy as the dev window, no long-only
-signal we measured earns back the ~12 bps round-trip cost, so race mode
-is built to clear the trade-count bar at the smallest bleed per fill
-rather than to promise a profit; the dev schedule is fitted data for the
-frozen dev window, not a forecast of the live one.
+Honest limitation: on the choppy dev tape this live logic bleeds a little
+(−$1.75 to −$4.85 per 240-bar window, −$5.07 over the full 1,440 bars at
+0.54% max drawdown) — the ~0.16% round-trip cost is not earned back by
+any long-only signal we measured there. It is built to clear the
+trade-count bar at the smallest bleed per fill and to be positioned for
+the live window's regime, not to promise a profit on either tape.
