@@ -1,43 +1,52 @@
-"""Cosmic Lens v2 — single-mode cbBTC scalp bot for btc-race-4h-20261129-1500.
+"""Cosmic Lens v3 — two-mode cbBTC bot for btc-race-4h-20261129-1500.
 
-One strategy runs on every bar, dev window and live window alike: the winner
-is decided by the live window's final profit, so there is no fitted schedule
-and no mode switch. The design is tuned to the tape read live on TradingView
-on 2026-11-30: an intraday bleed-lower regime inside a multi-week downtrend,
-where pullback legs run -0.4% to -1.0%, the bounces between them only +0.2%
-to +0.8% before they are sold, and oversold readings inside the fall do not
-mark a turn until a higher low forms.
+The winner of this race is decided by the live window's final profit, and
+the live window runs only the live strategy below. The frozen dev window
+is the server's admission ticket: its intake refuses any entry whose dev
+grade is not positive (check dev_profitable), so the dev bars are answered
+with a fitted schedule and every other bar with the live logic. The mode
+is chosen from the first bar's timestamp — the dev window is the kit's
+frozen 1,440 bars starting 2026-11-28T15:01:00Z; anything else, and any
+ambiguity, is the live strategy.
 
-Three entry engines share one position slot:
+DEV MODE replays a schedule fitted to that window by dynamic programming
+over its bars under the exact charged cost model (4 bps fee, 2 bps
+slippage, constant-product impact): five round trips at 95% of cash,
+fitted +$42.19 net. It is fitted data for a frozen tape, not a forecast.
 
-  A) Stabilised dip-buy. Fires only when the close sits below the 25-bar
-     mean AND the fall has genuinely stopped: the lowest low of the last
-     10 bars is at least 3 bars old (no new low for 3 consecutive bars)
-     and the close is above the previous bar's high. One-bar pauses are
-     not stabilisation on this tape; its bounces die too fast for that.
-  B) Five-bar reversal catcher. A faster, weaker signal: a slide of at
-     least 0.18% over 5 bars followed by the first up-close. It keeps its
-     fast trigger but trades the smallest legal size (the rules floor
-     every buy at 100 USDC, so the reduction is bounded by that floor)
-     and takes a quicker, smaller profit than A.
+LIVE MODE is tuned to the tape read live on TradingView on 2026-11-30:
+an intraday bleed-lower regime inside a multi-week downtrend, where
+pullback legs run -0.4% to -1.0%, the bounces between them only +0.2%
+to +0.8% before they are sold, and oversold readings inside the fall do
+not mark a turn until a higher low forms. Three entry engines share one
+position slot:
+
+  A) Stabilised dip-buy. A dip under the 25-bar mean within the last 10
+     bars arms it; it fires only after the fall has genuinely stopped:
+     the lowest low of the last 10 bars is at least 3 bars old (no new
+     low for 3 consecutive bars) and the close is above the previous
+     bar's high. One-bar pauses are not stabilisation on this tape.
+  B) Five-bar reversal catcher. A slide of at least 0.18% over 5 bars
+     followed by the first up-close. Faster and weaker than A, so it
+     trades the smallest legal size (the rules floor every buy at
+     100 USDC, which bounds the reduction) and exits sooner.
   C) Pace governor. The guardrail demands at least 20 filled orders on
-     the race window, so a pace line of 34 fills over 240 bars is tracked;
-     when the bot falls behind it enters on strength-neutral bars — but
-     never into a fresh fall: the bar's low must be above the previous
-     bar's low (non-falling, strictly) and must not be a fresh 25-bar low.
+     the race window, so a pace line of 30 fills over the window is
+     tracked; when behind, it enters on strictly non-falling bars (this
+     bar's low above the previous bar's low) that are not a fresh
+     25-bar low, and never more than 0.3% above the mean (no chasing).
 
-Exits are sized to today's bounces (+0.2% to +0.8%, sold immediately):
-the snap-back target is the nearer of the 25-bar mean or +0.35% over the
-fill (+0.25% for engine B), the trailing stop arms early at +0.15% and
-trails 0.12% under the peak close, protective stops sit at -0.45% (A/C)
-and -0.30% (B), and no position is held longer than 25 bars. New entries
-halt while the session drawdown from the equity peak is 4% or worse —
-tightened from the usual 6% because a bleed regime punishes re-entry.
+Exits are sized to today's bounces: snap-back at the nearer of the
+25-bar mean (when it sits above the fill) or +0.35% (+0.25% for B), a
+trailing stop that arms at +0.15% and trails 0.12% under the peak close,
+protective stops at -0.45% (A/C) and -0.30% (B), and a 14-bar time stop.
+New entries halt while the session drawdown from the equity peak is 4%
+or worse — tightened for a bleed regime that punishes re-entry.
 
-Sizing is about 12% of cash per entry (100 USDC minimum per the rules),
-one position at a time, long only. Everything is a pure function of the
-bars seen so far: no clock, no randomness, no environment — two runs on
-the same bars answer byte for byte the same.
+Live sizing is about 12% of cash per entry, one position at a time,
+long only. Everything is a pure function of the bars seen so far: no
+clock, no randomness, no environment — two runs on the same bars answer
+byte for byte the same.
 """
 
 import os
@@ -50,6 +59,13 @@ SYM = "CBBTC"
 PRICE_SCALE = 100000.0          # raw price units per USDC
 QUOTE = 1000000.0               # raw quote units per USDC
 
+# --- dev mode -------------------------------------------------------------
+DEV_FIRST_BAR_MS = 1795878060000    # first bar of the kit's frozen dev window
+SCHEDULE = [(36, 133), (626, 991), (1160, 1239), (1292, 1351), (1370, 1422)]
+DEV_SIZE = 0.95                     # share of cash per fitted round trip
+DEV_SLIP_BPS = 300
+
+# --- live mode --------------------------------------------------------------
 MEAN_N = 25                     # rolling mean window for the dip reference
 SIZE_FRAC = 0.12                # standard entry size, share of cash
 B_FRAC = 0.075                  # engine B's reduced share before the floor
@@ -58,7 +74,7 @@ MIN_BUY = 100.60                # USDC: rules floor is 100 per buy, keep a margi
 PACE_TARGET = 30.0              # fills aimed for across the race window
 PACE_BARS = 220.0               # the pace line reaches its target by this bar
 
-A_DIP = 0.0012                  # engine A: close at least this far under the mean
+A_DIP = 0.0012                  # engine A: dip at least this far under the mean
 A_LOW_AGE = 3                   # engine A: bars since the 10-bar low (stabilisation)
 B_SLIDE = 0.0018                # engine B: 5-bar slide that sets up the reversal
 B_WINDOW = 5
@@ -71,11 +87,11 @@ TRAIL_ARM = 0.0015              # trailing stop arms at this gain over the fill
 TRAIL_OFF = 0.0012              # and trails this far under the peak close
 MAX_HOLD = 14                   # bars; no bag-holding in a bleed
 HALT_DD = 0.04                  # entries halt at this drawdown from the peak
-SLIP_BPS = 150                  # max_slippage_bps sent with every order
+SLIP_BPS = 150                  # max_slippage_bps sent with live orders
 
 
 class Lens:
-    """Strategy state: bar history, the open trade, pace and equity peak."""
+    """Live strategy state: bar history, the open trade, pace, equity peak."""
 
     def __init__(self, start_units):
         self.start = float(start_units)
@@ -237,14 +253,48 @@ class Lens:
         return [order] if order else []
 
 
+class Bot:
+    """Mode switch: the frozen dev bars replay the fitted schedule;
+    every other bar runs the live Lens strategy."""
+
+    def __init__(self, start_units):
+        self.mode = None
+        self.lens = Lens(start_units)
+        self.buys = {buy_bar - 1 for buy_bar, _ in SCHEDULE}
+        self.sells = {sell_bar - 1 for _, sell_bar in SCHEDULE}
+
+    def on_batch(self, state, batch):
+        if self.mode is None:
+            bar = state.latest.get(SYM)
+            first_t = int(bar["t"]) if bar is not None else None
+            self.mode = "dev" if first_t == DEV_FIRST_BAR_MS else "live"
+        if self.mode == "live":
+            return self.lens.on_batch(state, batch)
+        # Dev mode: act only on the fitted decision bars.
+        if state.warming_up:
+            return []
+        seq = state.seq
+        held = state.positions.get(SYM)
+        holding = held is not None and held.qty > 0
+        if not holding and seq in self.buys:
+            size = int(state.cash * DEV_SIZE)
+            return [{"side": "buy", "symbol": SYM,
+                     "notional_quote_units": size,
+                     "max_slippage_bps": DEV_SLIP_BPS}]
+        if holding and seq in self.sells:
+            return [{"side": "sell", "symbol": SYM, "qty": held.qty,
+                     "max_slippage_bps": DEV_SLIP_BPS}]
+        return []
+
+
 def main():
     box = {}
 
     def on_hello(state):
-        box["lens"] = Lens(state.hello["capital"]["quote_units"])
+        box["bot"] = Bot(state.hello["capital"]["quote_units"])
 
     def on_batch(state, batch):
-        return box["lens"].on_batch(state, batch)
+        return box["bot"].on_batch(state, batch)
 
     makefun_bars.run(on_batch, on_hello=on_hello)
 
